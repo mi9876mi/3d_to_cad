@@ -1,4 +1,4 @@
-"""Refine VLM equipment proposals on the Local metric height rasters.
+"""Refine VLM equipment proposals on the Local metric height rasters (v6).
 
 Geometry is always derived from measured elevations. Image edges only break
 ties between supported fits. The original proposal is the explicit fallback.
@@ -7,11 +7,12 @@ from pathlib import Path
 import cv2 as cv
 import numpy as np
 from image_io import load_image, save_image
+from tray_refine import fit_tray, geometry as tray_geometry, _iou as _convex_iou
 from layout import read, contour_box, overlap, close_depth_gaps
 
 UNITS = {"CAB", "BOX", "AC"}
 DECKS = {"BASE", "BASE_EST", "EST", "PAD", "STEP", "COVER"}
-TARGETS = UNITS | DECKS | {"BANK", "ROOM"}
+TARGETS = UNITS | DECKS | {"BANK", "ROOM", "TRAY"}
 
 
 def dimensions(p):
@@ -34,7 +35,165 @@ def _sample(img, pts):
     return values
 
 
-def _plane(H, p, level, low):
+# Special cases use metric limits and additional evidence. No tolerance is
+# applied to final CAD coordinates, including when replaying a saved proposal.
+WALL_TOL_M = 0.05
+PARTIAL_MIN = 0.35
+
+
+def _wall_inset(fit, raw, wh, *, diagnostic=None):
+    """Fit a rectangular end against one wall, independently of the model label.
+
+    The *measured* wall contact is what matters. The original model box
+    identifies the target, but its distance from the fence is not a survey.
+    """
+    fit = np.asarray(fit, float)
+    raw = np.asarray(raw, float)
+    wh = np.asarray(wh, float)
+    info = diagnostic if diagnostic is not None else {}
+
+    def refuse(why):
+        info["wall_reason"] = why
+        return None, None
+
+    over = np.r_[-fit.min(0), fit.max(0) - wh]
+    outside = np.flatnonzero(over > 1e-9)
+    touching = not len(outside)
+    if touching:
+        outside = np.flatnonzero(over >= -1e-9)
+        if len(outside) != 1:
+            return np.clip(fit, 0, wh), None
+    if len(outside) != 1:
+        return refuse("候选跨越多面围墙")
+    if over.max() > WALL_TOL_M + 1e-9:
+        return refuse("越界 %.2f cm，超过 %.0f cm 收边上限" % (100 * over.max(), 100 * WALL_TOL_M))
+    wall = int(outside[0])
+    axis, sign = wall % 2, 1 if wall < 2 else -1
+    boundary = 0.0 if sign == 1 else wh[axis]
+    a = int(np.argmin(sign * (fit[:, axis] + np.roll(fit[:, axis], -1))))
+    b = (a + 1) % 4
+    near = [a, b]
+    far = [(a - 1) % 4, (b + 1) % 4]
+    normal = fit[far[0]] - fit[a]
+    projected = sign * normal[axis]
+    if touching and max(abs(fit[near, axis] - boundary)) > 1e-8:
+        # Just one inside corner meets the wall. No change is needed.
+        return np.clip(fit, 0, wh), None
+    if projected < 1e-6 or projected < np.cos(np.radians(6)) * np.linalg.norm(normal):
+        return refuse("候选斜穿墙线，无法按贴墙边校正")
+    depth = max(0.0, float(over[wall]))
+    if depth / projected > 0.10 + 1e-9:
+        return refuse("收边将损失超过 10% 的进深")
+    # Axis-constrained least squares for a near-parallel contact. Both
+    # wall-side vertices coincide with the wall. Do not skew the rectangle.
+    snapped = fit.copy()
+    snapped[near, axis] = boundary
+    snapped[far, axis] = fit[far, axis].mean()
+    for i, j in zip(near, far):
+        snapped[[i, j], 1 - axis] = fit[[i, j], 1 - axis].mean()
+    can_align = (
+        np.max(abs(fit[near, axis] - boundary)) <= WALL_TOL_M + 1e-9
+        and np.max(abs(snapped - fit)) <= WALL_TOL_M + 1e-9
+        and np.all(snapped >= -1e-9)
+        and np.all(snapped <= wh + 1e-9)
+    )
+    if can_align:
+        result = snapped
+    else:
+        # Preserve the measured direction for a more oblique end.
+        result = fit.copy()
+        result[near] += normal * (depth / projected)
+    if np.any(result < -1e-9) or np.any(result > wh + 1e-9):
+        return refuse("校正后轮廓仍在墙外")
+    result = np.clip(result, 0, wh)
+    iou = _convex_iou(raw, result)
+    covered = _coverage(iou, _area(raw), _area(result))
+    info.update(wall_iou=iou, wall_coverage=covered)
+    # A two-axis offset can lower IoU even when the proposed centre is
+    # in the central half of the measured surface. Check both dimensions
+    # separately. A much larger box requires real overlap, not proximity.
+    relative_shift = np.abs(raw.mean(0) - result.mean(0)) / np.maximum(np.ptp(result, axis=0), 1e-8)
+    info["relative_center_shift"] = relative_shift
+    if iou < 0.235 or (iou < 0.48 and covered < 0.70 and np.max(relative_shift) > 0.25):
+        return refuse("贴墙候选与提议框覆盖不足（IoU %.3f，较小框覆盖 %.1f%%）" % (iou, 100 * covered))
+    return (
+        result,
+        dict(
+            wall=("左", "下", "右", "上")[wall],
+            edge=a,
+            overrun_m=depth,
+            original_xy=fit,
+            raw_gap_m=float(min((raw[:, axis] - boundary) * sign)),
+            full_contact=bool(can_align),
+            corrected_iou=iou,
+            smaller_coverage=covered,
+        ),
+    )
+
+
+def _slab_rim(H, p, coeff):
+    """Test visible border strips separately from the obstructed interior."""
+    center = p.mean(0)
+    y, x = np.nonzero(_mask(H.shape, p))
+    expected = (np.column_stack([x, y]) - center) * 0.01
+    residual = H[y, x] - (expected * coeff[:2]).sum(1) - coeff[2]
+    # A ring enclosing measured lower ground is not an occluded slab.
+    below = float(np.mean(residual < -0.067))
+    support = []
+    for a, b in zip(p, np.roll(p, -1, axis=0)):
+        normal = (a + b) * 0.5 - center
+        normal /= max(np.linalg.norm(normal), 1e-9)
+        edge = a + (b - a) * np.linspace(0.06, 0.94, 40)[:, None]
+        coords = edge[None] - np.array([2, 4, 7, 10, 13])[:, None, None] * normal
+        vals = _sample(H, coords.reshape(-1, 2)).reshape(5, -1)
+        pred = ((coords - center) * coeff[:2]).sum(-1) * 0.01 + coeff[2]
+        support.append(float(np.mean((np.abs(vals - pred) < 0.067).sum(0) >= 2)))
+    return np.asarray(support), below
+
+
+def _tower_reference(tower, winner):
+    """Use a circular pole's centre, never samples on its rim as individual legs."""
+    points = np.asarray(tower["xy"], dtype=float)
+    poly = np.float32(winner["xy"])
+    base_center = poly.mean(0).astype(float)
+    short = min(winner["size_m"])
+    pole = tower.get("kind") == "monopole" or len(points) > 4
+    axis = points.mean(0)
+    dist = float(np.linalg.norm(axis - base_center))
+    clearance = float(cv.pointPolygonTest(poly, tuple(map(float, axis)), True))
+    limit = min(0.10, 0.14 * short)
+    whole = winner["proposal_iou"] >= 0.70 and short >= 1.0
+    whole_limit = min(0.22, 0.12 * short)
+    check = dict(
+        mode="monopole" if pole else "legs",
+        center_distance_m=dist,
+        center_clearance_m=clearance,
+        center_limit_m=whole_limit if whole else limit,
+        candidate_xy=winner["xy"],
+        proposal_iou=winner["proposal_iou"],
+        inside=winner["inside"],
+    )
+    if pole:
+        # The measured pole envelope can include a flange, cables or brackets.
+        # Only the axis is the support point. Keep the measured pad edges.
+        if clearance < 0.25 * short or dist > check["center_limit_m"]:
+            return None, check
+        return ("塔心" if dist <= limit else "单管塔塔心"), check
+    nearest = float(np.min(np.linalg.norm(points - base_center, axis=1)))
+    check["nearest_vertex_m"] = nearest
+    if nearest <= limit:
+        return "塔脚", check
+    if whole and dist <= whole_limit and len(points) >= 3:
+        if all(cv.pointPolygonTest(poly, tuple(map(float, leg)), True) >= 0.04 for leg in points):
+            return "多塔脚共用基础", check
+    return None, check
+
+
+def _footing_anchor(tower, winner):
+    return _tower_reference(tower, winner)[0]
+
+
+def _plane(H, p, level, low, partial=False):
     """RANSAC in metres. Use independent, measured pixels for the final score."""
     y, x = np.nonzero(_mask(H.shape, p))
     if len(x) < 90:
@@ -67,7 +226,8 @@ def _plane(H, p, level, low):
         return None
     residual = np.abs((A * coeff).sum(1) - values)
     inside = np.mean(residual < (0.067 if low else 0.105))
-    if inside < (0.39 if low else 0.56):
+    minimum = (PARTIAL_MIN if partial else 0.39) if low else 0.56
+    if inside < minimum:
         return None
     return coeff, float(inside)
 
@@ -187,7 +347,8 @@ def _contours(z, rough, kind, retry=False):
 # Only retry classes whose footprint is defined by an equipment top or a slab.
 # Footings still need tower-leg registration. Steps and covers stay conservative.
 SLABS = {"BASE", "BASE_EST"}
-RETRY = UNITS | SLABS | {"BANK", "ROOM"}
+UPPER = UNITS | {"BANK", "ROOM"}
+RETRY = UPPER | SLABS
 
 
 def _coverage(iou, a, b):
@@ -288,12 +449,7 @@ class Refiner:
         def reject(reason):
             if rejects is not None:
                 rejects[reason] = rejects.get(reason, 0) + 1
-            if (
-                trace is not None
-                and min(dims) >= 0.085
-                and max(dims) <= 9 * min(dims)
-                and np.all((fit >= 0) & (fit <= self.wh))
-            ):
+            if trace is not None and min(dims) >= 0.085 and max(dims) <= 9 * min(dims):
                 similarity = float(overlap(xy, fit))
                 if similarity > trace.get("proposal_iou", 0.0):
                     trace.update(
@@ -303,6 +459,8 @@ class Refiner:
                         size_ratio=dims / raw_dims,
                         center_shift_m=float(np.linalg.norm(fit.mean(0) - xy.mean(0))),
                         level_m=float(level),
+                        xy=fit,
+                        constraints=diagnostic.copy(),
                     )
             return None
 
@@ -312,12 +470,28 @@ class Refiner:
         fit = (p + start) * self.step + self.origin
         dims = np.array(dimensions(fit))
         raw_dims = np.array(dimensions(xy))
-        if np.any(fit < 0) or np.any(fit > self.wh):
-            return reject("越过围墙")
+        diagnostic = {}
+        inset = None
+        if np.any(fit <= 1e-9) or np.any(fit >= self.wh - 1e-9):
+            diagnostic["overrun_m"] = np.maximum(0, np.r_[-fit.min(0), fit.max(0) - self.wh])
+            adjusted, inset = _wall_inset(fit, xy, self.wh, diagnostic=diagnostic)
+            if adjusted is None:
+                return reject(diagnostic["wall_reason"])
+            fit = adjusted
+            p = self.pixels(fit) - start
+            dims = np.array(dimensions(fit))
+            if inset:
+                diagnostic["wall_adjustment"] = inset
         if min(dims) < 0.085 or max(dims) / min(dims) > 9:
             return reject("顶面过小或过细")
         ratio = dims / raw_dims
-        if kind in UNITS and (dims[0] > 2.5 or dims[0] / dims[1] > 5.5):
+        iou = inset["corrected_iou"] if inset else overlap(xy, fit)
+        # Neither a ROOM/CAB mix-up nor a BANK label should determine
+        # whether we can use a well-localised, independently measured lid.
+        # An untrimmed BANK may have several lids. Keep its existing
+        # whole-row search rather than accepting a partial lid too early.
+        strong_match = kind in UPPER and (inset is not None or (iou >= 0.60 and kind != "BANK"))
+        if not strong_match and kind in UNITS and (dims[0] > 2.5 or dims[0] / dims[1] > 5.5):
             return reject("单机尺寸异常")
         if kind in {"EST", "PAD"} and max(dims) > 1.35 * min(dims):
             return reject("塔基长宽比异常")
@@ -328,7 +502,10 @@ class Refiner:
         else:
             min_ratio = 0.72 if kind == "BANK" else (0.37 if kind == "AC" else 0.46)
             limit = np.clip(0.35 * raw_dims[1] + 0.095, 0.17, 0.46 if kind in UNITS else 0.65)
-            if kind == "BANK":
+            if strong_match:
+                min_ratio = 0.46
+                limit = max(limit, min(0.60, 0.25 * max(raw_dims)))
+            elif kind == "BANK":
                 limit = min(limit, 0.20)
         # A long bank clipped by the fence may be too narrow as well as too long.
         width_limit = 2.0 if retry and kind == "BANK" and raw_dims[0] > 6 * raw_dims[1] else 1.72
@@ -336,7 +513,6 @@ class Refiner:
             return reject("尺寸比例超限")
         if shift > limit:
             return reject("中心偏移超限")
-        iou = overlap(xy, fit)
         coverage = _coverage(iou, _area(fit), _area(xy))
         if retry:
             if iou < 0.075 or coverage < 0.32 or (iou < 0.12 and coverage < 0.70):
@@ -349,31 +525,73 @@ class Refiner:
                 or cv.pointPolygonTest(np.float32(p), tuple(rough.mean(0)), True) < -3
             ):
                 return reject("中心不在对方框内")
-        plane = _plane(H, p, level, low)
+        # Only a close, already well-localised low slab may enter the
+        # 35–39% interval. Slope, point-count and RANSAC tests are unchanged.
+        eligible = (
+            kind in SLABS | {"PAD", "EST"}
+            and not retry
+            and iou >= 0.70
+            and min(dims) >= 0.50
+            and shift <= min(0.20, 0.18 * min(dims))
+        )
+        plane = _plane(H, p, level, low, partial=eligible)
         if plane is None:
             return reject("有效平面不足")
         coeff, fill = plane
+        partial = eligible and fill < 0.39
+        if partial or inset:
+            diagnostic["inside"] = fill
         cut = max(0.70, 0.55 * level) if envelope else None
         hits, drops, texture = _sides(H, edge, p, coeff, low, cut)
-        if (hits > 0.29).sum() < 3 or hits.mean() < 0.40 or (drops > 0.24).sum() < 2:
+        if partial or inset:
+            diagnostic.update(side_support=hits, edge_drop=drops)
+        measured = np.ones(4, dtype=bool)
+        if inset:
+            # Do not use the wall itself as a measured equipment edge.
+            measured[inset["edge"]] = False
+            if min(hits[measured]) < 0.30 or hits[measured].mean() < 0.56:
+                return reject(
+                    "贴墙候选其余三边支持不足（最低 %.0f%%，平均 %.0f%%）"
+                    % (100 * min(hits[measured]), 100 * hits[measured].mean())
+                )
+            if (drops[measured] > 0.24).sum() < 2:
+                return reject("贴墙候选其余三边中，实测落差不足两边")
+        if partial:
+            rim, lower = _slab_rim(H, p, coeff)
+            diagnostic.update(rim_support=rim, lower_fraction=lower)
+            if lower > 0.20:
+                return reject("台面内部有大面积实测低面")
+            if (rim >= 0.40).sum() < 3 or rim.mean() < 0.48 or hits.mean() < 0.48:
+                return reject("低覆盖台面的外圈支持不足")
+        # Score the observable edges only. A fence is neither a missing
+        # equipment edge nor positive evidence for the equipment.
+        side_score = hits[measured].mean()
+        if (hits[measured] > 0.29).sum() < 3 or side_score < 0.40 or (drops[measured] > 0.24).sum() < 2:
             return reject("边界落差不足")
-        if (hits < 0.12).any() and (fill < 0.72 or hits.mean() < 0.56):
+        if not (partial or inset) and (hits < 0.12).any() and (fill < 0.72 or hits.mean() < 0.56):
             return reject("缺边且顶面支持不足")
-        support = 0.43 * hits.mean() + 0.20 * drops.mean() + 0.29 * fill + 0.08 * texture.mean()
+        support = (
+            0.43 * side_score
+            + 0.20 * drops[measured].mean()
+            + 0.29 * fill
+            + 0.08 * texture[measured].mean()
+        )
         score = 0.74 * support + 0.15 * iou + 0.11 * (1 - shift / limit)
         if support < 0.49 or score < 0.49:
             return reject("综合得分不足")
         if retry:
-            if kind == "BANK" and not envelope:
+            if kind == "BANK" and not envelope and not inset:
                 # A change in roof height inside a bank is not its outer edge.
                 # Keep a wall-side barrier but require a drop on both short ends.
                 lens = np.linalg.norm(np.roll(p, -1, axis=0) - p, axis=1)
                 if max(lens) > 1.5 * min(lens) and np.min(drops[lens < 1.1 * min(lens)]) < 0.23:
                     return reject("设备组端部仍有连续高面")
             # A weak geometric prior calls for stronger *measured* evidence.
-            if hits.mean() < 0.51 or support < 0.57 or fill < (0.46 if low else 0.62):
+            if side_score < 0.51 or support < 0.57 or fill < (0.46 if low else 0.62):
                 return reject("扩大搜索后顶面或边界支持不足")
-            if (coverage < 0.55 or iou < 0.15) and (support < 0.65 or (drops > 0.28).sum() < 3):
+            if (coverage < 0.55 or iou < 0.15) and (
+                support < 0.65 or (drops[measured] > 0.28).sum() < 3
+            ):
                 return reject("低重叠候选缺少强边界")
             score = 0.68 * support + 0.12 * iou + 0.12 * coverage + 0.08 * (1 - shift / limit)
         return dict(
@@ -394,6 +612,8 @@ class Refiner:
             smaller_coverage=float(coverage),
             source=source,
             core_margin_px=margin,
+            **({"wall_adjustment": inset} if inset else {}),
+            **({"partial_plane": True, "rim_support": rim, "lower_fraction": lower} if partial else {}),
         )
 
     def _retry(self, kind, xy, region, log):
@@ -458,6 +678,63 @@ class Refiner:
     def fit(self, kind, xy, items, old=None):
         """Return a polygon and an audit record, with no mutation of the scene."""
         xy = np.asarray(xy, float)
+        if kind == "TRAY":
+            return fit_tray(self, xy, items, old, wall_inset=_wall_inset)
+
+        poly, log = self._fit_surface(kind, xy, items, old)
+        # Preserve successful fits, neighbour/ambiguity safeguards and tower
+        # checks. Only an empty geometric search can trigger the other height
+        # map. Do not change a user's class, ID, or name during this check.
+        if not log.get("no_surface") or kind not in UPPER | SLABS | {"PAD", "EST"}:
+            return poly, log
+        low = kind in UPPER
+        other = "BASE" if low else "ROOM"
+        height = self._load("height.npy")
+        if height is None or height.ndim != 2:
+            return poly, log
+        px = self.pixels(xy)
+        x, y = np.maximum(0, np.floor(px.min(0)).astype(int))
+        x1, y1 = np.minimum(height.shape[::-1], np.ceil(px.max(0)).astype(int) + 1)
+        if x1 <= x or y1 <= y:
+            return poly, log
+        crop = height[y:y1, x:x1]
+        values = crop[_mask(crop.shape, px - [x, y]) & np.isfinite(crop)]
+        # A slab underneath a visible cabinet is not a second choice for
+        # its footprint. Conversely require a clear upper surface to override
+        # a low-object hint, not a small piece of the tower above a pad.
+        if len(values) < 75:
+            return poly, log
+        tall = np.mean(values > 1.35)
+        if low and (tall > 0.20 or np.mean((values > 0.025) & (values < 1.36)) < 0.25):
+            return poly, log
+        if not low and tall < 0.48:
+            return poly, log
+        candidate, check = self._fit_surface(other, xy, items, old, alternate=True)
+        log["other_surface_check"] = dict(
+            source="low_height" if low else "height", reason=check["reason"], status=check["status"]
+        )
+        if check["status"] not in {"aligned", "refined"}:
+            return poly, log
+        if check["proposal_iou"] < 0.65 or check["support"] < 0.55:
+            log["other_surface_check"]["reason"] = "跨高度层候选的重合度或实测支持不足"
+            return poly, log
+        if not low and check.get("top_m", 0) <= 1.35:
+            return poly, log
+        for item in items:
+            if item is old or item["layer"] not in UPPER | DECKS:
+                continue
+            if overlap(candidate, item["xy"]) > 0.52:
+                log["other_surface_check"]["reason"] = "跨高度层候选与已有设备重合"
+                return poly, log
+        check.update(
+            kind=kind,
+            geometry_source="lower_surface" if low else "upper_surface",
+            primary_reason=log["reason"],
+            reason=("低层台面" if low else "上层顶面") + "复核通过，" + check["reason"],
+        )
+        return candidate, check
+
+    def _fit_surface(self, kind, xy, items, old=None, alternate=False):
         log = dict(kind=kind, raw_xy=xy.tolist(), raw_size_m=dimensions(xy), status="fallback")
 
         def retain(reason):
@@ -476,11 +753,13 @@ class Refiner:
             return retain("缺少对应的高度或纹理栅格，或搜索区域过大")
         H, z, _, rough, _, _ = region
         if np.count_nonzero(np.isfinite(H) & _mask(H.shape, rough)) < 75:
+            log["no_surface"] = True
             return retain("框内有效高度点不足")
         candidates = []
         rejects = log["first_rejections"] = {}
+        nearest = {}
         for params in _contours(z, rough, kind):
-            c = self._candidate(kind, rough, xy, params, region, rejects=rejects)
+            c = self._candidate(kind, rough, xy, params, region, rejects=rejects, trace=nearest)
             if c is not None:
                 candidates.append(c)
         tower = next((o["xy"] for o in items if o["layer"] == "TOWER"), None)
@@ -501,7 +780,7 @@ class Refiner:
                 if c is not None:
                     c["occlusion"] = detail
                     candidates.append(c)
-        retry = not candidates and kind in RETRY
+        retry = not candidates and not alternate and kind in RETRY
         if retry:
             log.update(
                 search="expanded",
@@ -525,34 +804,39 @@ class Refiner:
                     cause += "（长 %.2f 倍，宽 %.2f 倍）" % tuple(sample["size_ratio"])
                 elif cause == "重叠覆盖不足":
                     cause += "（IoU %.2f）" % sample["proposal_iou"]
+                log["no_surface"] = True
                 return retain("扩大搜索仍未通过，" + cause)
             log.pop("most_overlapping_rejection", None)
         if not candidates:
-            return retain("未精修，" + _failure(rejects))
+            if nearest:
+                log["most_overlapping_rejection"] = nearest
+            log["no_surface"] = True
+            return retain("未精修，" + (nearest.get("reason") or _failure(rejects)))
         candidates.sort(key=lambda c: -c["score"])
         winner = candidates[0]
         fit = winner["xy"]
         if kind in {"PAD", "EST"}:
             tower = next((o for o in items if o["layer"] == "TOWER"), None)
             if tower is not None:
-                legs = np.array(tower["xy"])
-                if len(legs) > 4:
-                    legs = legs.mean(0)[None]
-                if np.min(np.linalg.norm(legs - fit.mean(0), axis=1)) > min(
-                    0.10, 0.14 * min(winner["size_m"])
-                ):
+                anchor, check = _tower_reference(tower, winner)
+                log["tower_check"] = check
+                if not anchor:
+                    if check["mode"] == "monopole":
+                        return retain("单管塔塔心与实测基础不匹配，中心偏距 %.1f cm" % (100 * check["center_distance_m"]))
                     return retain("顶面偏离塔脚，可能只测到部分基础")
+                winner["tower_anchor"] = anchor
+            elif winner.get("partial_plane"):
+                return retain("低覆盖塔基缺少塔脚位置校验")
+        cautious = retry or winner.get("partial_plane") or winner.get("wall_adjustment")
         # Do not skip a blocked winner and jump to the next cabinet instead.
         for item in items:
             if item is old:
                 continue
-            if retry and kind in SLABS and item["layer"] in UNITS | {"ROOM", "BANK"}:
+            if cautious and kind in SLABS and item["layer"] in UNITS | {"ROOM", "BANK"}:
                 if overlap(fit, item["xy"]) > 0.72:
                     return retain("平台候选与设备 " + item["code"] + " 轮廓重合，保留原框")
-            if retry and (
-                (kind == "BANK" and item["layer"] in UNITS)
-                or (kind in UNITS and item["layer"] == "BANK")
-                or (kind in SLABS and item["layer"] in SLABS)
+            if cautious and (
+                (kind in UPPER and item["layer"] in UPPER) or (kind in SLABS and item["layer"] in SLABS)
             ):
                 if overlap(fit, item["xy"]) > 0.52:
                     return retain("与已有对象 " + item["code"] + " 高度重合，保留原框")
@@ -572,12 +856,19 @@ class Refiner:
             previous = np.asarray(old["xy"])
             if overlap(previous, xy) > 0.2 and overlap(fit, previous) < 0.10:
                 return retain("修正位置可能跳到相邻设备")
+        wall_match = winner.get("wall_adjustment")
         close_match = (
-            winner["proposal_iou"] > 0.91
+            (not wall_match or wall_match["raw_gap_m"] <= 0.005)
+            and winner["proposal_iou"] > 0.91
             and winner["center_shift_m"] < 0.018
             and max(np.abs(winner["size_m"] - log["raw_size_m"])) < 0.035
         )
-        if not close_match and winner["proposal_iou"] > 0.80:
+        if (
+            not close_match
+            and winner["proposal_iou"] > 0.80
+            and not winner.get("wall_adjustment")
+            and not winner.get("partial_plane")
+        ):
             # Do not pull an already well-supported outline away for a tiny
             # score gain, particularly on compact lids and equipment by walls.
             current = self._candidate(kind, rough, xy, (rough, winner["top_m"], 0), region)
@@ -600,6 +891,19 @@ class Refiner:
             return xy, log
         log.update({k: v for k, v in winner.items() if k != "xy"})
         reason = "扩大搜索后匹配顶面与边界" if retry else "局部顶面与边界支持"
+        if winner.get("wall_adjustment"):
+            adjustment = winner["wall_adjustment"]
+            contact = "整边贴墙" if adjustment["full_contact"] else "保留方向收边"
+            reason = "%s侧%s，越界修正 %.2f cm，实测顶面和其余三边通过" % (
+                adjustment["wall"],
+                contact,
+                100 * adjustment["overrun_m"],
+            )
+
+        elif winner.get("partial_plane"):
+            reason = "台面覆盖率 %.2f%%，外圈及边界落差通过" % (winner["inside"] * 100)
+            if "tower_anchor" in winner:
+                reason += "，" + winner["tower_anchor"] + "位置通过"
         log.update(status="refined", reason=reason, final_xy=fit.tolist())
         return fit, log
 
@@ -687,7 +991,19 @@ class Refiner:
                 q = np.int32(np.rint((p - [a, b] + 0.5) * scale - 0.5))
                 for color, width in [((27, 30, 32), 5), (ink, 2)]:
                     cv.polylines(panel, [q], True, color, width, cv.LINE_AA)
+                if log["kind"] == "TRAY":
+                    start, end = np.int32(np.rint([(q[0] + q[3]) * 0.5, (q[1] + q[2]) * 0.5]))
+                    for color, w in (((27, 30, 32), 3), (ink, 1)):
+                        cv.line(panel, tuple(start), tuple(end), color, w, cv.LINE_AA)
+                        for point in (start, end):
+                            cv.circle(panel, tuple(point), 4, color, w, cv.LINE_AA)
+                    size_m = log["raw_size_m"] if title == "VLM" else log["size_m"]
+                    title = ("INPUT" if title == "VLM" else title) + "  %.2f x %.2f m" % tuple(size_m)
                 panel = cv.copyMakeBorder(panel, 32, 3, 3, 3, cv.BORDER_CONSTANT, value=(47, 36, 24))
+                if log["kind"] == "TRAY" and panel.shape[1] < 340:
+                    panel = cv.copyMakeBorder(
+                        panel, 0, 0, 0, 340 - panel.shape[1], cv.BORDER_CONSTANT, value=(47, 36, 24)
+                    )
                 cv.putText(
                     panel,
                     d["code"] + "   " + title,
@@ -704,8 +1020,8 @@ class Refiner:
             log["preview"] = name
 
 
-def retry_result(result, codes=None, output=None):
-    """Re-evaluate only final REVIEW proposals using their saved metric rasters."""
+def retry_result(result, codes=None, output=None, trays=False):
+    """Replay REVIEW items or explicitly requested TRAY segments on saved rasters."""
     from audit import verify, write_clean
     from cad_helpers import labels
     from draw import draw
@@ -729,15 +1045,18 @@ def retry_result(result, codes=None, output=None):
     pending = [
         o
         for o in scene.items
-        if o.get("refinement", {}).get("status") == "fallback"
-        and o["layer"] in TARGETS
+        if o["layer"] in TARGETS
         and (not selected or o["code"] in selected)
+        and (
+            (o["layer"] == "TRAY" and (trays or bool(selected)))
+            or (not trays and o.get("refinement", {}).get("status") == "fallback")
+        )
     ]
     skipped = selected - {o["code"] for o in pending}
     if skipped:
-        print("编号不存在或最终状态不是 REVIEW，跳过", ", ".join(sorted(skipped)))
+        print("编号不存在或不符合本次复测条件，跳过", ", ".join(sorted(skipped)))
     if not pending:
-        print("最终图中没有符合条件的 REVIEW 设备，保留上次输出。")
+        print("没有符合条件的对象，保留上次输出。")
         return None
     out = fresh(Path(output).resolve() if output else src.parent, src.name + "_refit")
     rows = []
@@ -752,6 +1071,13 @@ def retry_result(result, codes=None, output=None):
             item.update(xy=p, uv=uv, mesh_xy=uv @ scene.rot, size=dimensions(p), basis="模型定位，离线三维顶面精修")
         elif log["status"] == "aligned":
             item["basis"] = "模型定位，三维顶面吻合"
+        if item["layer"] == "TRAY":
+            if log["status"] == "refined":
+                item.update(tray_geometry(p), basis="离线走线架双轨精修")
+                if "centerline" in item:
+                    item["centerline"] = item["axis"] + scene.offset
+            elif log["status"] == "aligned":
+                item["basis"] = "走线架双轨吻合"
         if "top_m" in log:
             item["top_m"] = log["top_m"]
         item["refinement"] = log
@@ -779,12 +1105,13 @@ def retry_result(result, codes=None, output=None):
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="离线复测上次站点结果中的 REVIEW 框，不调用模型。")
+    parser = argparse.ArgumentParser(description="离线复测 REVIEW 框或走线架，使用已有高度图和纹理，不调用模型。")
     parser.add_argument("--result", type=Path, required=True, help="上次运行生成的单站目录，内含 initial/work")
-    parser.add_argument("--codes", nargs="+", help="仅复测指定编号，例如 D1 F2。默认复测全部 REVIEW 设备")
+    parser.add_argument("--trays", action="store_true", help="仅精修走线架，包含旧版未精修的 TRAY，可与 --codes 配合")
+    parser.add_argument("--codes", nargs="+", help="仅复测指定编号，例如 L1 L2 或 D1 F2。默认复测 REVIEW 对象")
     parser.add_argument("--out", type=Path, help="新结果的父目录，默认与原结果并列")
     args = parser.parse_args()
     try:
-        retry_result(args.result, args.codes, args.out)
+        retry_result(args.result, args.codes, args.out, args.trays)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
